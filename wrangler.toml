@@ -9,7 +9,7 @@ binding = "ASSETS"
 [[d1_databases]]
 binding = "DB"
 database_name = "almotassem-db"
-database_id = "ضع_D1_ID_هنا"
+database_id = "b23f1d89-ada4-454b-a133-751949a02f40"
 
 [vars]
 SESSION_TTL_HOURS = "168"
