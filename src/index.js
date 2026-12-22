@@ -1,5 +1,5 @@
 /* ============================================================
-   almotassem-site — Worker الكامل v4
+   almotassem-site — Worker v5 (ImageKit بدل R2)
 ============================================================ */
 
 const DEFAULT_CONTENT = {
@@ -204,11 +204,69 @@ async function seedContent(env, userId) {
   await env.DB.batch(stmts);
 }
 
+/* ============ ImageKit ============ */
+async function uploadToImageKit(env, file, filename) {
+  const privateKey = env.IMAGEKIT_PRIVATE_KEY;
+  if (!privateKey) {
+    throw new Error('IMAGEKIT_PRIVATE_KEY غير مضبوط');
+  }
+
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  const base64 = btoa(binary);
+
+  const formData = new FormData();
+  formData.append('file', base64);
+  formData.append('fileName', filename || 'file');
+
+  const res = await fetch('https://upload.imagekit.io/api/v1/files/upload', {
+    method: 'POST',
+    headers: { 'Authorization': 'Basic ' + btoa(privateKey + ':') },
+    body: formData
+  });
+
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error('ImageKit upload failed (' + res.status + '): ' + text);
+  }
+
+  const data = JSON.parse(text);
+  if (!data.url || !data.fileId) {
+    throw new Error('ImageKit: استجابة غير متوقعة');
+  }
+  return data;
+}
+
+async function deleteFromImageKit(env, fileId) {
+  const privateKey = env.IMAGEKIT_PRIVATE_KEY;
+  if (!privateKey || !fileId) return false;
+  try {
+    const res = await fetch(
+      'https://api.imagekit.io/v1/files/' + encodeURIComponent(fileId),
+      {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Basic ' + btoa(privateKey + ':') }
+      }
+    );
+    return res.ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+/* ============ Router ============ */
 async function handleAPI(request, env, url) {
   const path = url.pathname.replace(/^\/api/, '');
   const method = request.method;
 
-  if (path === '/health') return json({ ok: true, ts: Date.now() });
+  if (path === '/health') {
+    return json({ ok: true, ts: Date.now(), imagekit: !!env.IMAGEKIT_PRIVATE_KEY });
+  }
 
   if (path === '/auth/status' && method === 'GET') {
     const c = await env.DB.prepare('SELECT COUNT(*) as c FROM users').first();
@@ -292,27 +350,13 @@ async function handleAPI(request, env, url) {
 
   if (path.startsWith('/media/') && method === 'GET') {
     const id = path.split('/')[2];
-    const row = await env.DB.prepare('SELECT * FROM media WHERE id = ?').bind(id).first();
-    if (!row) return json({ error: 'not_found' }, 404);
-    const obj = await env.R2.get(row.filename);
-    if (!obj) return json({ error: 'not_found' }, 404);
-    const headers = new Headers();
-    obj.writeHttpMetadata(headers);
-    headers.set('etag', obj.httpEtag);
-    headers.set('cache-control', 'public, max-age=31536000, immutable');
-    headers.set('accept-ranges', 'bytes');
-    headers.set('content-type', row.mime || 'application/octet-stream');
-    headers.set('content-length', String(row.size));
-    const range = request.headers.get('range');
-    if (range) {
-      const [start, end] = range.replace('bytes=', '').split('-').map(x => parseInt(x, 10));
-      const s0 = start || 0;
-      const e0 = end || row.size - 1;
-      headers.set('content-range', `bytes ${s0}-${e0}/${row.size}`);
-      headers.set('content-length', String(e0 - s0 + 1));
-      return new Response(obj.body, { status: 206, headers });
-    }
-    return new Response(obj.body, { headers });
+    const row = await env.DB.prepare('SELECT external_url FROM media WHERE id = ?')
+      .bind(id).first();
+    if (!row || !row.external_url) return json({ error: 'not_found' }, 404);
+    return new Response(null, {
+      status: 302,
+      headers: { 'Location': row.external_url, 'Cache-Control': 'public, max-age=86400' }
+    });
   }
 
   if (path === '/contact' && method === 'POST') {
@@ -366,30 +410,48 @@ async function handleAPI(request, env, url) {
     const fd = await request.formData();
     const file = fd.get('file');
     if (!file) return json({ error: 'no_file' }, 400);
+
     const maxMB = parseInt(env.MAX_UPLOAD_MB || '50', 10);
     if (file.size > maxMB * 1024 * 1024)
       return json({ error: 'too_large', message: `الحد الأقصى ${maxMB}MB` }, 400);
-    const id = crypto.randomUUID();
-    const ext = (file.name.split('.').pop() || 'bin').toLowerCase();
-    const key = `${id}.${ext}`;
-    const buffer = await file.arrayBuffer();
+
     const isVideo = file.type.startsWith('video/');
     const isImage = file.type.startsWith('image/');
     const kind = isVideo ? 'video' : isImage ? 'image' : 'file';
-    await env.R2.put(key, buffer, { httpMetadata: { contentType: file.type } });
+
+    let ikResult;
+    try {
+      ikResult = await uploadToImageKit(env, file, file.name);
+    } catch (e) {
+      console.error('ImageKit upload error:', e);
+      return json({
+        error: 'upload_failed',
+        message: 'فشل الرفع: ' + e.message
+      }, 500);
+    }
+
+    const id = crypto.randomUUID();
     await env.DB.prepare(
-      `INSERT INTO media (id, filename, original_name, mime, kind, size, uploaded_by) VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).bind(id, key, file.name, file.type, kind, buffer.byteLength, session.user_id).run();
+      `INSERT INTO media (id, filename, original_name, mime, kind, size, file_id, external_url, uploaded_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      id, ikResult.name || file.name, file.name, file.type, kind,
+      file.size, ikResult.fileId, ikResult.url, session.user_id
+    ).run();
+
     await logAudit(env, session.user_id, 'upload', 'media', id, file.name, request);
-    return json({ ok: true, id, url: `/api/media/${id}`, kind, size: buffer.byteLength });
+    return json({
+      ok: true, id, url: `/api/media/${id}`,
+      external_url: ikResult.url, kind, size: file.size
+    });
   }
 
   if (path.startsWith('/media/') && method === 'DELETE') {
     const id = path.split('/')[2];
-    const row = await env.DB.prepare('SELECT filename FROM media WHERE id = ?')
+    const row = await env.DB.prepare('SELECT file_id FROM media WHERE id = ?')
       .bind(id).first();
     if (row) {
-      await env.R2.delete(row.filename);
+      if (row.file_id) await deleteFromImageKit(env, row.file_id);
       await env.DB.prepare('DELETE FROM media WHERE id = ?').bind(id).run();
       await logAudit(env, session.user_id, 'delete', 'media', id, null, request);
     }
@@ -437,7 +499,7 @@ async function handleAPI(request, env, url) {
 
   if (path === '/backups' && method === 'GET') {
     const r = await env.DB.prepare(
-      'SELECT * FROM backups ORDER BY created_at DESC LIMIT 50'
+      'SELECT id, filename, size, note, created_at, created_by FROM backups ORDER BY created_at DESC LIMIT 50'
     ).all();
     return json({ ok: true, backups: r.results });
   }
@@ -454,26 +516,23 @@ async function handleAPI(request, env, url) {
     const filename = `backup-${ts}.json`;
     const dataStr = JSON.stringify({ snapshot, meta: { created_at: Date.now(), note } }, null, 2);
     const bytes = new TextEncoder().encode(dataStr).length;
-    await env.BACKUPS.put(filename, dataStr, {
-      httpMetadata: { contentType: 'application/json' }
-    });
+
     await env.DB.prepare(
-      `INSERT INTO backups (id, filename, size, note, created_by) VALUES (?, ?, ?, ?, ?)`
-    ).bind(id, filename, bytes, note || null, session.user_id).run();
+      `INSERT INTO backups (id, filename, size, note, data, created_by) VALUES (?, ?, ?, ?, ?, ?)`
+    ).bind(id, filename, bytes, note || null, dataStr, session.user_id).run();
+
     await logAudit(env, session.user_id, 'backup_create', 'backup', id, null, request);
     return json({ ok: true, id, filename, size: bytes });
   }
 
   if (path.startsWith('/backups/') && method === 'GET' && path.endsWith('/download')) {
     const id = path.split('/')[2];
-    const row = await env.DB.prepare('SELECT filename FROM backups WHERE id = ?')
+    const row = await env.DB.prepare('SELECT filename, data FROM backups WHERE id = ?')
       .bind(id).first();
     if (!row) return json({ error: 'not_found' }, 404);
-    const obj = await env.BACKUPS.get(row.filename);
-    if (!obj) return json({ error: 'missing' }, 404);
-    return new Response(obj.body, {
+    return new Response(row.data || '{}', {
       headers: {
-        'content-type': 'application/json',
+        'content-type': 'application/json; charset=utf-8',
         'content-disposition': `attachment; filename="${row.filename}"`
       }
     });
@@ -481,12 +540,10 @@ async function handleAPI(request, env, url) {
 
   if (path.startsWith('/backups/') && method === 'POST') {
     const id = path.split('/')[2];
-    const row = await env.DB.prepare('SELECT filename FROM backups WHERE id = ?')
+    const row = await env.DB.prepare('SELECT data FROM backups WHERE id = ?')
       .bind(id).first();
-    if (!row) return json({ error: 'not_found' }, 404);
-    const obj = await env.BACKUPS.get(row.filename);
-    if (!obj) return json({ error: 'missing' }, 404);
-    const parsed = await obj.json();
+    if (!row || !row.data) return json({ error: 'not_found' }, 404);
+    const parsed = JSON.parse(row.data);
     const snapshot = parsed.snapshot || parsed;
     const stmts = [];
     for (const [section, data] of Object.entries(snapshot)) {
