@@ -5,12 +5,12 @@ compatibility_date = "2024-11-01"
 [assets]
 directory = "./public"
 binding = "ASSETS"
-run_worker_first = true   # ← هذا السطر مهم جداً
+run_worker_first = true
 
 [[d1_databases]]
 binding = "DB"
 database_name = "almotassem-db"
-database_id = "bff5477b-3149-4708-852e-d1d062f83bbf"
+database_id = "b23f1d89-ada4-454b-a133-751949a02f40"
 
 [vars]
 SESSION_TTL_HOURS = "168"
